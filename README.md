@@ -295,3 +295,7 @@ There are mainly two modbus command-types: "query" and "set". Query always start
 
 
 
+
+## License
+
+This project is licensed under the [MIT License](LICENSE). Third-party libraries used by the firmware keep their own licenses.
