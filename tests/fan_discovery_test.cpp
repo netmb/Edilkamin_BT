@@ -21,7 +21,29 @@ int main() {
     assert(config["min_temp"] == 5 && config["max_temp"] == 35);
     assert(config["optimistic"].is<bool>() && !config["optimistic"].as<bool>());
     assert(config["retain"].is<bool>() && !config["retain"].as<bool>());
+    assert(config["availability"]["topic"] == "edilkamin/322707E4/bridge/availability");
     assert(config["device"]["identifiers"][0] == "322707E4");
+  }
+  for (const char *switchJson : {
+           helper.jsonAutodiscoverRelax,
+           helper.jsonAutodiscoverCronoMode,
+           helper.jsonAutodiscoverStandbyMode,
+           helper.jsonAutodiscoverBluetooth,
+           helper.jsonAutodiscoverAutomaticMode}) {
+    JsonDocument config;
+    assert(!deserializeJson(config, switchJson));
+    assert(config["retain"].is<bool>() && !config["retain"].as<bool>());
+    assert(config["optimistic"].is<bool>() && config["optimistic"].as<bool>());
+    assert(config["availability"]["topic"] == "edilkamin/322707E4/bridge/availability");
+  }
+  for (const char *sensorJson : {
+           helper.jsonAutodiscoverStatus,
+           helper.jsonAutodiscoverThermocouple,
+           helper.jsonAutodiscoverPelletLevel}) {
+    JsonDocument config;
+    assert(!deserializeJson(config, sensorJson));
+    assert(config["optimistic"].isNull());
+    assert(config["availability"]["topic"] == "edilkamin/322707E4/bridge/availability");
   }
   for (uint8_t fan = 2; fan <= 3; ++fan) {
     JsonDocument config;

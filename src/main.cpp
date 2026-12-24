@@ -14,7 +14,6 @@
 #include <LittleFS.h>
 #include <NimBLEDevice.h>
 #include <PubSubClient.h>
-#include <TelnetStream.h>
 #include <WiFi.h>
 #include <WiFiManager.h>
 
@@ -23,6 +22,7 @@
 #define debug(x) Serial.print(x)
 #define debugln(x) Serial.println(x)
 #elif DEBUG == 2
+#include <TelnetStream.h>
 #define debug(x) TelnetStream.print(x)
 #define debugln(x) TelnetStream.println(x)
 #else
@@ -30,14 +30,14 @@
 #define debugln(x)
 #endif
 
-const char *hostname PROGMEM = "edilkaminble";
+const char *hostname = "edilkaminble";
 
-char mqtt_server[40];
+char mqtt_server[40] = "";
 char mqtt_port[6] = "1883";
-char mqtt_user[32];
-char mqtt_pass[32];
+char mqtt_user[32] = "";
+char mqtt_pass[32] = "";
 char ntp_server[40] = "pool.ntp.org";
-char ntp_offset[6] = "7200";
+char ntp_offset[8] = "7200";
 
 // Flag for saving data
 bool shouldSaveConfig = false;
@@ -65,33 +65,41 @@ uint8_t status = START;
 bool doBtConnect = true;
 volatile bool btResponse = false;
 volatile bool bleRequestPending = false;
-bool btWriteRequest = false;
 static BLEUUID serviceUUID("abf0");
 static BLEUUID charUUIDWrite("abf1");
 static BLEUUID charUUIDRead("abf2");
-static boolean bleDoConnect = false;
-static boolean bleConnected = false;
-static boolean bleDoScan = false;
-static BLERemoteCharacteristic *pRemoteCharacteristicWrite;
-static BLERemoteCharacteristic *pRemoteCharacteristicRead;
-static BLEAdvertisedDevice *myDevice;
-static BLEClient *pClient;
+static volatile bool bleDoConnect = false;
+static volatile bool bleConnected = false;
+static volatile bool bleScanRunning = false;
+static bool bleDisconnectRequested = false;
+static BLEAddress cachedBleAddress;
+static bool hasCachedBleAddress = false;
+static uint8_t bleDirectConnectFailures = 0;
+static uint8_t bleScanFailures = 0;
+static BLERemoteCharacteristic *pRemoteCharacteristicWrite = nullptr;
+static BLERemoteCharacteristic *pRemoteCharacteristicRead = nullptr;
+static BLEClient *pClient = nullptr;
 unsigned long currentMillis = 0;
 unsigned long msLastQuery = 0;
 unsigned long msLastMqttConnect = 0;
-unsigned long msLastBleConnect = 0;
+unsigned long msLastMqttAttempt = 0;
+unsigned long msLastBleAttempt = 0;
 unsigned long writeTimestamp = 0;
 unsigned long bleLastConnect = 0;
-unsigned long bleLastSwitchOff = 0;
-const long queryInterval = 2000;
-const long responseTimeout = 2000;
-const long connectTimeout = 1000 * 30;     // 30 sec
-const long bleConnectTimeout = 1000 * 300; // 5 min
-const long bleOnTime = 1000 * 30;          // 30 sec
-const long bleOffTime = 1000 * 120;        // 2 min
+const unsigned long queryInterval = 1000;
+const unsigned long responseTimeout = 2000;
+const unsigned long mqttReconnectInterval = 5000;          // 5 sec backoff
+const unsigned long mqttWatchdogTimeout = 5UL * 60 * 1000; // 5 min
+const unsigned long bleRetryInterval = 5000;               // 5 sec
+const unsigned long bleScanRetryInterval = 15000;          // 15 sec when stove absent
+const unsigned long bleOnTime = 30UL * 1000;               // 30 sec
+const unsigned long bleOffTime = 120UL * 1000;             // 2 min
 
 FanControl fans;
+bool btManualOff = false;
+unsigned long bleLastSwitchOff = 0;
 bool fanDiscoveryDirty = true;
+bool staticDiscoveryDirty = true;
 bool fan1PowerValid = false;
 bool fan1PowerFresh = false;
 // Bootstrap reads run once per connection, independently of the rotating poll.
@@ -112,11 +120,16 @@ unsigned long sensorUpdated[SensorDiscovery::Count] = {};
 const unsigned long sensorMaxAge = 10UL * 60 * 1000;
 AlarmReset::Transaction alarmReset;
 bool diagnosticDiscoveryDirty = true;
+bool alarmAvailabilityDirty = false;
+bool alarmResultDirty = false;
 bool diagnosticSeen[Diagnostics::Count] = {};
 bool diagnosticValid[Diagnostics::Count] = {};
+bool diagnosticDirty[Diagnostics::Count] = {};
 char diagnosticValues[Diagnostics::Count][24] = {};
 unsigned long diagnosticUpdated[Diagnostics::Count] = {};
 unsigned diagnosticNext = 0;
+bool diagnosticFullRefresh = true;
+bool diagnosticBootPassDone = false;
 int currentDiagnostic = -1;
 unsigned long diagnosticLastRefresh = 0;
 uint16_t bleMtu = 23;
@@ -133,7 +146,6 @@ struct btWriteMapping {
   byte cmd[6];
 };
 
-uint8_t btWriteQueueIndex = 0;
 const uint8_t btWriteQueueLength = 10;
 btWriteMapping btWriteQueue[btWriteQueueLength] = {};
 
@@ -151,7 +163,6 @@ const queryLookup queryQueue[] = {
     {Helper::READ_ALARM, h.readAlarm},
     {Helper::READ_CANALIZED_2, h.readCanalized2},
     {Helper::READ_CANALIZED_3, h.readCanalized3},
-    {Helper::READ_POWER, h.readPower},
     {Helper::READ_AUTOMATIC, h.readAutomatic},
     {Helper::READ_ON_OFF_CHRONO, h.readOnOffChrono},
     {Helper::READ_MAIN_ENV_TEMP, h.readMainEnvTemp},
@@ -248,6 +259,7 @@ void publishSensorDiscovery() {
   for (unsigned i = 0; i < SensorDiscovery::Count; ++i) {
     const auto id = static_cast<SensorDiscovery::Id>(i);
     char topic[100];
+    bool sensorOk = true;
     // Never announce a temperature on a stove that has not returned this sensor.
     if (sensorSeen[i]) {
       JsonDocument config;
@@ -255,12 +267,13 @@ void publishSensorDiscovery() {
       String payload;
       serializeJson(config, payload);
       SensorDiscovery::configTopic(topic, sizeof(topic), id);
-      success = mqttClient.publish(topic, payload.c_str(), true) && success;
+      sensorOk = mqttClient.publish(topic, payload.c_str(), true) && sensorOk;
       SensorDiscovery::topic(topic, sizeof(topic), id, "state");
-      success = mqttClient.publish(topic, sensorValues[i], true) && success;
+      sensorOk = mqttClient.publish(topic, sensorValues[i], true) && sensorOk;
     }
     SensorDiscovery::topic(topic, sizeof(topic), id, "availability");
-    success = mqttClient.publish(topic, sensorValid[i] && success ? "ONLINE" : "OFFLINE", true) && success;
+    sensorOk = mqttClient.publish(topic, sensorValid[i] && sensorOk ? "ONLINE" : "OFFLINE", true) && sensorOk;
+    success = sensorOk && success;
   }
   sensorDiscoveryDirty = !success;
 }
@@ -268,9 +281,9 @@ void publishSensorDiscovery() {
 void publishAlarmAvailability() {
   const bool available = operatingStateKnown && operatingState == 7 &&
       millis() - operatingStateUpdated < sensorMaxAge && !alarmReset.busy();
-  if (!mqttClient.publish("edilkamin/322707E4/alarm_reset/availability",
-                          available ? "ONLINE" : "OFFLINE", true))
-    diagnosticDiscoveryDirty = true;
+  alarmAvailabilityDirty = !mqttClient.publish(
+      "edilkamin/322707E4/alarm_reset/availability",
+      available ? "ONLINE" : "OFFLINE", true);
 }
 
 void publishAlarmResult() {
@@ -283,8 +296,8 @@ void publishAlarmResult() {
   case AlarmReset::Result::StillActive: alarmResetResult = "Alarm active at verification"; break;
   case AlarmReset::Result::Failed: alarmResetResult = "Request failed"; break;
   }
-  if (!mqttClient.publish("edilkamin/322707E4/alarm_reset_result/state", alarmResetResult, true))
-    diagnosticDiscoveryDirty = true;
+  alarmResultDirty = !mqttClient.publish(
+      "edilkamin/322707E4/alarm_reset_result/state", alarmResetResult, true);
   publishAlarmAvailability();
 }
 
@@ -292,7 +305,17 @@ void invalidateDiagnostic(unsigned id) {
   diagnosticValid[id] = false;
   char topic[120];
   DiagnosticDiscovery::topic(topic, sizeof(topic), id, "availability");
-  if (!mqttClient.publish(topic, "OFFLINE", true)) diagnosticDiscoveryDirty = true;
+  diagnosticDirty[id] = !mqttClient.publish(topic, "OFFLINE", true);
+}
+
+void invalidateDiagnosticsFor(uint16_t reg, uint16_t count) {
+  for (unsigned i = 0; i < Diagnostics::Count; ++i)
+    if (Diagnostics::fields[i].reg == reg && Diagnostics::fields[i].count == count)
+      invalidateDiagnostic(i);
+  if (reg == 0x0335 && count == 5) {
+    for (unsigned p = 0; p < 5; ++p)
+      invalidateDiagnostic(Diagnostics::WorkingHoursP1 + p);
+  }
 }
 
 void publishDiagnostic(unsigned id, const char *value) {
@@ -304,17 +327,49 @@ void publishDiagnostic(unsigned id, const char *value) {
   DiagnosticDiscovery::topic(topic, sizeof(topic), id, "state");
   const bool sent = mqttClient.publish(topic, value, true);
   DiagnosticDiscovery::topic(topic, sizeof(topic), id, "availability");
-  if (!mqttClient.publish(topic, sent ? "ONLINE" : "OFFLINE", true) || !sent)
-    diagnosticDiscoveryDirty = true;
+  const bool availSent = mqttClient.publish(topic, sent ? "ONLINE" : "OFFLINE", true);
+  diagnosticDirty[id] = !(sent && availSent);
 }
 
-void refreshDiagnostics() {
+void refreshDiagnostics(bool full = true) {
   // A second press coalesces with the current pass; it cannot restart a read.
   if (diagnosticNext >= Diagnostics::Count && currentDiagnostic < 0) {
+    diagnosticFullRefresh = full;
     diagnosticNext = 0;
     diagnosticLastRefresh = millis();
+  } else if (full) {
+    diagnosticFullRefresh = true;
   }
-  doBtConnect = true;
+  if (!btManualOff) doBtConnect = true;
+}
+
+bool shouldSkipDiagnostic(unsigned id) {
+  const auto &field = Diagnostics::fields[id];
+  if (!diagnosticFullRefresh && field.kind == Diagnostics::Text)
+    return true;
+  // When MTU supports the 5-register working-hours block read, WorkingHoursTotal
+  // populates P1..P5 in the same reply, saving 5 roundtrips.
+  if (id >= Diagnostics::WorkingHoursP1 && id <= Diagnostics::WorkingHoursP5) {
+    byte totalReq[6];
+    Diagnostics::request(totalReq, Diagnostics::WorkingHoursTotal);
+    const size_t expected = BleFrame::expectedResponseSize(totalReq);
+    if (expected != 0 && expected + 3 <= bleMtu)
+      return true;
+  }
+  // Avoid reading the same (reg, count) twice in one pass.
+  for (unsigned prev = 0; prev < id; ++prev) {
+    if (Diagnostics::fields[prev].reg == field.reg &&
+        Diagnostics::fields[prev].count == field.count &&
+        !shouldSkipDiagnostic(prev))
+      return true;
+  }
+  // Operating status/alarm registers are already polled continuously by queryQueue.
+  if (!diagnosticFullRefresh &&
+      (field.reg == 0x02e4 || field.reg == 0x02e5 || field.reg == 0x02e6) &&
+      field.count == 1 && diagnosticValid[id] &&
+      millis() - diagnosticUpdated[id] < 60UL * 1000)
+    return true;
+  return false;
 }
 
 void decodeDiagnostics(const byte *frame) {
@@ -329,11 +384,26 @@ void decodeDiagnostics(const byte *frame) {
     else
       invalidateDiagnostic(i);
   }
+  if (reg == 0x0335 && count == 5 && frame[2] == 10) {
+    for (unsigned p = 0; p < 5; ++p) {
+      const unsigned id = Diagnostics::WorkingHoursP1 + p;
+      char value[24];
+      if (Diagnostics::decode(id, frame + 3 + p * 2, 2, value, sizeof(value)))
+        publishDiagnostic(id, value);
+      else
+        invalidateDiagnostic(id);
+    }
+  }
   if (reg == 0x02e5 && count == 1) {
     operatingState = frame[3];
     operatingStateKnown = true;
     operatingStateUpdated = millis();
     publishAlarmAvailability();
+  }
+  if (reg == 0x02e6 && count == 1 && currentOp != Helper::READ_ALARM) {
+    char value[8];
+    snprintf(value, sizeof(value), "%u", frame[3]);
+    publishSensor(SensorDiscovery::Alarm, value);
   }
 }
 
@@ -343,16 +413,19 @@ void publishDiagnosticDiscovery() {
   String payload;
   JsonDocument config;
   for (unsigned i = 0; i < Diagnostics::Count; ++i) {
+    bool itemOk = true;
     if (diagnosticSeen[i]) {
       DiagnosticDiscovery::build(config, i);
       payload = ""; serializeJson(config, payload);
       DiagnosticDiscovery::configTopic(topic, sizeof(topic), i);
-      success = mqttClient.publish(topic, payload.c_str(), true) && success;
+      itemOk = mqttClient.publish(topic, payload.c_str(), true) && itemOk;
       DiagnosticDiscovery::topic(topic, sizeof(topic), i, "state");
-      success = mqttClient.publish(topic, diagnosticValues[i], true) && success;
+      itemOk = mqttClient.publish(topic, diagnosticValues[i], true) && itemOk;
     }
     DiagnosticDiscovery::topic(topic, sizeof(topic), i, "availability");
-    success = mqttClient.publish(topic, diagnosticValid[i] ? "ONLINE" : "OFFLINE", true) && success;
+    itemOk = mqttClient.publish(topic, diagnosticValid[i] && itemOk ? "ONLINE" : "OFFLINE", true) && itemOk;
+    diagnosticDirty[i] = !itemOk;
+    success = itemOk && success;
   }
   for (unsigned alarm = 0; alarm < 2; ++alarm) {
     DiagnosticDiscovery::button(config, alarm != 0);
@@ -364,7 +437,9 @@ void publishDiagnosticDiscovery() {
   DiagnosticDiscovery::result(config);
   payload = ""; serializeJson(config, payload);
   success = mqttClient.publish("homeassistant/sensor/edilkamin_322707E4_alarm_reset_result/config", payload.c_str(), true) && success;
-  success = mqttClient.publish("edilkamin/322707E4/alarm_reset_result/state", alarmResetResult, true) && success;
+  const bool resultSent = mqttClient.publish("edilkamin/322707E4/alarm_reset_result/state", alarmResetResult, true);
+  alarmResultDirty = !resultSent;
+  success = resultSent && success;
   diagnosticDiscoveryDirty = !success;
   publishAlarmAvailability();
 }
@@ -372,20 +447,49 @@ void publishDiagnosticDiscovery() {
 void publishTemperature(const char *topic, const byte *data) {
   char value[12];
   StoveProtocol::temperature(StoveProtocol::word(data), value, sizeof(value));
-  mqttClient.publish(topic, value);
+  mqttClient.publish(topic, value, true);
+}
+
+void publishPowerPreset(byte level) {
+  static const char *const presets[] = {
+      nullptr, "Man. P1", "Man. P2", "Man. P3", "Man. P4", "Man. P5"};
+  if (level >= 1 && level <= 5)
+    mqttClient.publish("edilkamin/322707E4/preset_mode/state", presets[level], true);
+}
+
+void publishFan1Mode(byte level) {
+  if (level >= 1 && level <= 6)
+    mqttClient.publish("edilkamin/322707E4/fan_mode/state", FanControl::mode(level), true);
 }
 
 void hexDebug(byte *data, size_t length) {
-  char output[(length * 2) + 1];
+#if DEBUG != 0
+  char output[25];
+  if (length > 12) length = 12;
   char *ptr = &output[0];
-  int i;
-  for (i = 0; i < length; i++) {
-    ptr += sprintf(ptr, "%02X", (int)data[i]);
+  for (size_t i = 0; i < length; i++) {
+    ptr += snprintf(ptr, sizeof(output) - static_cast<size_t>(ptr - output),
+                    "%02X", (int)data[i]);
   }
+  *ptr = '\0';
   debug(output);
+#else
+  (void)data;
+  (void)length;
+#endif
 }
 
 bool queueBtCommand(Helper::btCmds name, const byte *cmd) {
+  // Coalesce rapid target temperature updates (e.g. HA slider drags) in-place.
+  if (name == Helper::SET_WRITE_NEW_TEMP) {
+    for (uint8_t i = 0; i < btWriteQueueLength; i++) {
+      if (btWriteQueue[i].name == Helper::SET_WRITE_NEW_TEMP) {
+        memcpy(btWriteQueue[i].cmd, cmd, 6);
+        if (!btManualOff) doBtConnect = true;
+        return true;
+      }
+    }
+  }
   for (uint8_t i = 0; i < btWriteQueueLength; i++) {
     if (btWriteQueue[i].name == Helper::NO_CMD) {
       btWriteQueue[i].name = name;
@@ -393,7 +497,7 @@ bool queueBtCommand(Helper::btCmds name, const byte *cmd) {
       debug(F(", queued at index:"));
       debug(i);
       debugln();
-      doBtConnect = true;
+      if (!btManualOff) doBtConnect = true;
       return true;
     }
   }
@@ -443,9 +547,7 @@ void handleBtFailure() {
   if (lastBtCommand[1] == 3) {
     const uint16_t reg = StoveProtocol::word(lastBtCommand + 2);
     const uint16_t count = StoveProtocol::word(lastBtCommand + 4);
-    for (unsigned i = 0; i < Diagnostics::Count; ++i)
-      if (Diagnostics::fields[i].reg == reg && Diagnostics::fields[i].count == count)
-        invalidateDiagnostic(i);
+    invalidateDiagnosticsFor(reg, count);
   }
   currentDiagnostic = -1;
   if (lastBtCommand[1] == 3 && StoveProtocol::word(lastBtCommand + 2) == 0x02e5) {
@@ -479,38 +581,21 @@ void handleBtFailure() {
   }
 }
 
-bool writeBtData() {
-  currentDiagnostic = -1;
-  lastBtCommandLength = 6;
-  // Finish a confirmed prerequisite before any bootstrap or queued operation.
-  bool selected = controlTransaction.take(lastBtCommand);
-  if (selected) currentOp = transactionOp;
-  if (!selected && alarmReset.requestReady()) {
-    selected = alarmReset.take(lastBtCommand, lastBtCommandLength);
-    if (selected) currentOp = Helper::ACKNOWLEDGE_ALARM;
-  }
-  while (fanRefreshStep < fanRefreshComplete && !selected) {
-    const uint8_t step = fanRefreshStep++;
-    if (step == 0) {
-      currentOp = Helper::READ_NUMBER_FAN;
-      memcpy(lastBtCommand, h.readNumberFan, 6);
-    } else if (step == 1) {
-      currentOp = Helper::READ_RELAX;
-      memcpy(lastBtCommand, h.readRelax, 6);
-    } else if (step == 2) {
-      currentOp = Helper::READ_FAN;
-      memcpy(lastBtCommand, h.readFan, 6);
-    } else if (fans.hasExtraFans()) {
-      currentOp = Helper::READ_FAN_23;
-      memcpy(lastBtCommand, h.readFan23, 6);
-    } else {
-      continue;
-    }
-    selected = true;
-  }
-  for (int i = 0; i < btWriteQueueLength && !selected; ++i) {
+static bool isDirectUserWrite(Helper::btCmds op) {
+  return op == Helper::SET_ON_OFF ||
+         op == Helper::SET_WRITE_NEW_TEMP ||
+         op == Helper::SET_RELAX_STATUS ||
+         op == Helper::SET_STANDBY_STATUS ||
+         op == Helper::SET_ON_OFF_CHRONO ||
+         op == Helper::SET_CHANGE_AUTO_SWITCH;
+}
+
+static bool dequeueBtWrite(bool directUserWriteOnly) {
+  for (int i = 0; i < btWriteQueueLength; ++i) {
     if (btWriteQueue[i].name == Helper::NO_CMD)
       continue;
+    if (directUserWriteOnly && !isDirectUserWrite(btWriteQueue[i].name))
+      return false;
     currentOp = btWriteQueue[i].name;
     memcpy(lastBtCommand, btWriteQueue[i].cmd, 6);
     // Keep arrival order even when new MQTT commands arrive during a request.
@@ -535,8 +620,46 @@ bool writeBtData() {
                   transactionOp == Helper::SET_ON_OFF_CHRONO ? Helper::READ_ON_OFF_CHRONO :
                   Helper::SET_CHANGE_AUTO_SWITCH;
     }
+    return true;
+  }
+  return false;
+}
+
+bool writeBtData() {
+  currentDiagnostic = -1;
+  lastBtCommandLength = 6;
+  // Finish a confirmed prerequisite before any bootstrap or queued operation.
+  bool selected = controlTransaction.take(lastBtCommand);
+  if (selected) currentOp = transactionOp;
+  if (!selected && alarmReset.requestReady()) {
+    selected = alarmReset.take(lastBtCommand, lastBtCommandLength);
+    if (selected) currentOp = Helper::ACKNOWLEDGE_ALARM;
+  }
+  // Execute fan-independent user commands immediately after BLE wake-up
+  // instead of blocking them behind the multi-read fan bootstrap.
+  if (!selected)
+    selected = dequeueBtWrite(true);
+  while (fanRefreshStep < fanRefreshComplete && !selected) {
+    const uint8_t step = fanRefreshStep++;
+    if (step == 0) {
+      currentOp = Helper::READ_NUMBER_FAN;
+      memcpy(lastBtCommand, h.readNumberFan, 6);
+    } else if (step == 1) {
+      currentOp = Helper::READ_RELAX;
+      memcpy(lastBtCommand, h.readRelax, 6);
+    } else if (step == 2) {
+      currentOp = Helper::READ_FAN;
+      memcpy(lastBtCommand, h.readFan, 6);
+    } else if (fans.hasExtraFans()) {
+      currentOp = Helper::READ_FAN_23;
+      memcpy(lastBtCommand, h.readFan23, 6);
+    } else {
+      continue;
+    }
     selected = true;
   }
+  if (!selected)
+    selected = dequeueBtWrite(false);
   if (!selected && fans.pending()) {
     selected = fans.beginWrite(lastBtCommand);
     currentOp = Helper::SET_FAN_2; // Both values use the same register/echo.
@@ -547,16 +670,24 @@ bool writeBtData() {
   }
   while (!selected && diagnosticNext < Diagnostics::Count) {
     const unsigned id = diagnosticNext++;
+    if (shouldSkipDiagnostic(id))
+      continue;
     Diagnostics::request(lastBtCommand, id);
     // The app negotiates a larger MTU for complete characteristic values.
     // Never turn an unsupported long notification into a disconnect loop.
-    if (BleFrame::expectedResponseSize(lastBtCommand) + 3 > bleMtu) {
-      invalidateDiagnostic(id);
+    const size_t expected = BleFrame::expectedResponseSize(lastBtCommand);
+    if (expected == 0 || expected + 3 > bleMtu) {
+      invalidateDiagnosticsFor(StoveProtocol::word(lastBtCommand + 2),
+                               StoveProtocol::word(lastBtCommand + 4));
       continue;
     }
     currentDiagnostic = static_cast<int>(id);
     currentOp = Helper::READ_DIAGNOSTIC;
     selected = true;
+  }
+  if (!selected && diagnosticNext >= Diagnostics::Count && !diagnosticBootPassDone) {
+    diagnosticBootPassDone = true;
+    diagnosticLastRefresh = millis();
   }
   if (!selected)
     return false;
@@ -622,75 +753,40 @@ bool processBtResponseData(byte *btData, size_t length = 32) {
       publishExtraFanStates();
     } else if (currentOp == Helper::SET_ON_OFF) {
       mqttClient.publish("edilkamin/322707E4/hvac_mode/state",
-                         (d.payload[5] & 1) ? "heat" : "off");
+                         (d.payload[5] & 1) ? "heat" : "off", true);
     } else if (currentOp == Helper::SET_RELAX_STATUS) {
       fans.setRelax(d.payload[4] != 0 || d.payload[5] != 0);
       publishFanAvailability();
       if (d.payload[4] == 0 && d.payload[5] == 0)
-        mqttClient.publish("edilkamin/322707E4/relax/state", "OFF");
+        mqttClient.publish("edilkamin/322707E4/relax/state", "OFF", true);
       else if (d.payload[4] == 1 && d.payload[5] == 1)
-        mqttClient.publish("edilkamin/322707E4/relax/state", "ON");
+        mqttClient.publish("edilkamin/322707E4/relax/state", "ON", true);
     } else if (currentOp == Helper::SET_WRITE_NEW_POWER && !automatic) {
       currentFan1Level = d.payload[4];
       currentPowerLevel = d.payload[5];
-      switch (d.payload[5]) {
-      case 1:
-        mqttClient.publish("edilkamin/322707E4/preset_mode/state", "Man. P1");
-        break;
-      case 2:
-        mqttClient.publish("edilkamin/322707E4/preset_mode/state", "Man. P2");
-        break;
-      case 3:
-        mqttClient.publish("edilkamin/322707E4/preset_mode/state", "Man. P3");
-        break;
-      case 4:
-        mqttClient.publish("edilkamin/322707E4/preset_mode/state", "Man. P4");
-        break;
-      case 5:
-        mqttClient.publish("edilkamin/322707E4/preset_mode/state", "Man. P5");
-        break;
-      }
+      publishPowerPreset(d.payload[5]);
     } else if (currentOp == Helper::SET_FAN_1) {
       currentFan1Level = d.payload[4];
       currentPowerLevel = d.payload[5];
-      switch (d.payload[4]) {
-      case 1:
-        mqttClient.publish("edilkamin/322707E4/fan_mode/state", "20%");
-        break;
-      case 2:
-        mqttClient.publish("edilkamin/322707E4/fan_mode/state", "40%");
-        break;
-      case 3:
-        mqttClient.publish("edilkamin/322707E4/fan_mode/state", "60%");
-        break;
-      case 4:
-        mqttClient.publish("edilkamin/322707E4/fan_mode/state", "80%");
-        break;
-      case 5:
-        mqttClient.publish("edilkamin/322707E4/fan_mode/state", "100%");
-        break;
-      case 6:
-        mqttClient.publish("edilkamin/322707E4/fan_mode/state", "Auto");
-        break;
-      }
+      publishFan1Mode(d.payload[4]);
     } else if (currentOp == Helper::SET_ON_OFF_CHRONO) {
       if (d.payload[5] == 0)
-        mqttClient.publish("edilkamin/322707E4/chrono_mode/state", "OFF");
+        mqttClient.publish("edilkamin/322707E4/chrono_mode/state", "OFF", true);
       else if (d.payload[5] == 1)
-        mqttClient.publish("edilkamin/322707E4/chrono_mode/state", "ON");
+        mqttClient.publish("edilkamin/322707E4/chrono_mode/state", "ON", true);
     } else if (currentOp == Helper::SET_STANDBY_STATUS) {
       if (d.payload[4] == 0 && d.payload[5] == 0)
-        mqttClient.publish("edilkamin/322707E4/standby/state", "OFF");
+        mqttClient.publish("edilkamin/322707E4/standby/state", "OFF", true);
       else if (d.payload[4] == 1 && d.payload[5] == 0)
-        mqttClient.publish("edilkamin/322707E4/standby/state", "ON");
+        mqttClient.publish("edilkamin/322707E4/standby/state", "ON", true);
     } else if (currentOp == Helper::SET_CHANGE_AUTO_SWITCH) {
       if (d.payload[4] == 0) {
         automatic = false;
-        mqttClient.publish("edilkamin/322707E4/automatic_mode/state", "OFF");
+        mqttClient.publish("edilkamin/322707E4/automatic_mode/state", "OFF", true);
       } else if (d.payload[4] == 1) {
         automatic = true;
-        mqttClient.publish("edilkamin/322707E4/automatic_mode/state", "ON");
-        mqttClient.publish("edilkamin/322707E4/preset_mode/state", "Auto");
+        mqttClient.publish("edilkamin/322707E4/automatic_mode/state", "ON", true);
+        mqttClient.publish("edilkamin/322707E4/preset_mode/state", "Auto", true);
       }
     } else if (currentOp == Helper::SET_WRITE_NEW_TEMP) {
       publishTemperature("edilkamin/322707E4/target_temperature/state", d.payload + 4);
@@ -704,7 +800,7 @@ bool processBtResponseData(byte *btData, size_t length = 32) {
     debugln();
     if (currentOp == Helper::READ_FIREPLACE_COMMANDS) {
       mqttClient.publish("edilkamin/322707E4/hvac_mode/state",
-                         (d.payload[4] & 1) ? "heat" : "off");
+                         (d.payload[4] & 1) ? "heat" : "off", true);
     } else if (currentOp == Helper::READ_ALARM) {
       char value[8];
       snprintf(value, sizeof(value), "%u", d.payload[3]);
@@ -731,30 +827,17 @@ bool processBtResponseData(byte *btData, size_t length = 32) {
     } else if (currentOp == Helper::READ_AUTOMATIC) {
       if (d.payload[3] == 1) {
         automatic = true;
-        mqttClient.publish("edilkamin/322707E4/automatic_mode/state", "ON");
-        mqttClient.publish("edilkamin/322707E4/preset_mode/state", "Auto");
+        mqttClient.publish("edilkamin/322707E4/automatic_mode/state", "ON", true);
+        mqttClient.publish("edilkamin/322707E4/preset_mode/state", "Auto", true);
       } else if (d.payload[3] == 0) {
         automatic = false;
-        mqttClient.publish("edilkamin/322707E4/automatic_mode/state", "OFF");
+        mqttClient.publish("edilkamin/322707E4/automatic_mode/state", "OFF", true);
+        if (fan1PowerValid) publishPowerPreset(currentPowerLevel);
       }
-    } else if (currentOp == Helper::READ_POWER && !automatic) {
-      currentPowerLevel = d.payload[4];
-      switch (d.payload[4]) {
-      case 1:
-        mqttClient.publish("edilkamin/322707E4/preset_mode/state", "Man. P1");
-        break;
-      case 2:
-        mqttClient.publish("edilkamin/322707E4/preset_mode/state", "Man. P2");
-        break;
-      case 3:
-        mqttClient.publish("edilkamin/322707E4/preset_mode/state", "Man. P3");
-        break;
-      case 4:
-        mqttClient.publish("edilkamin/322707E4/preset_mode/state", "Man. P4");
-        break;
-      case 5:
-        mqttClient.publish("edilkamin/322707E4/preset_mode/state", "Man. P5");
-        break;
+    } else if (currentOp == Helper::READ_POWER) {
+      if (d.payload[4] <= 5) {
+        currentPowerLevel = d.payload[4];
+        if (!automatic) publishPowerPreset(d.payload[4]);
       }
     } else if (currentOp == Helper::READ_MAIN_ENV_TEMP) {
       publishTemperature("edilkamin/322707E4/temperature/state", d.payload + 3);
@@ -767,26 +850,8 @@ bool processBtResponseData(byte *btData, size_t length = 32) {
       currentPowerLevel = d.payload[4];
       fan1PowerValid = fan1PowerFresh =
           currentFan1Level <= 6 && currentPowerLevel <= 5;
-      switch (d.payload[3]) {
-      case 1:
-        mqttClient.publish("edilkamin/322707E4/fan_mode/state", "20%");
-        break;
-      case 2:
-        mqttClient.publish("edilkamin/322707E4/fan_mode/state", "40%");
-        break;
-      case 3:
-        mqttClient.publish("edilkamin/322707E4/fan_mode/state", "60%");
-        break;
-      case 4:
-        mqttClient.publish("edilkamin/322707E4/fan_mode/state", "80%");
-        break;
-      case 5:
-        mqttClient.publish("edilkamin/322707E4/fan_mode/state", "100%");
-        break;
-      case 6:
-        mqttClient.publish("edilkamin/322707E4/fan_mode/state", "Auto");
-        break;
-      }
+      publishFan1Mode(d.payload[3]);
+      if (!automatic) publishPowerPreset(d.payload[4]);
     } else if (currentOp == Helper::READ_RELAX) {
       if (d.payload[4] <= 1) {
         fans.setRelax(d.payload[4] == 1);
@@ -795,23 +860,23 @@ bool processBtResponseData(byte *btData, size_t length = 32) {
         handleBtFailure();
       }
       if (d.payload[4] == 0)
-        mqttClient.publish("edilkamin/322707E4/relax/state", "OFF");
+        mqttClient.publish("edilkamin/322707E4/relax/state", "OFF", true);
       else if (d.payload[4] == 1)
-        mqttClient.publish("edilkamin/322707E4/relax/state", "ON");
+        mqttClient.publish("edilkamin/322707E4/relax/state", "ON", true);
     } else if (currentOp == Helper::READ_STANDBY_STATUS) {
       if (d.payload[3] == 0)
-        mqttClient.publish("edilkamin/322707E4/standby/state", "OFF");
+        mqttClient.publish("edilkamin/322707E4/standby/state", "OFF", true);
       else if (d.payload[3] == 1)
-        mqttClient.publish("edilkamin/322707E4/standby/state", "ON");
+        mqttClient.publish("edilkamin/322707E4/standby/state", "ON", true);
     } else if (currentOp == Helper::READ_ON_OFF_CHRONO) {
       if (d.payload[4] == 0)
-        mqttClient.publish("edilkamin/322707E4/chrono_mode/state", "OFF");
+        mqttClient.publish("edilkamin/322707E4/chrono_mode/state", "OFF", true);
       else if (d.payload[4] == 1)
-        mqttClient.publish("edilkamin/322707E4/chrono_mode/state", "ON");
+        mqttClient.publish("edilkamin/322707E4/chrono_mode/state", "ON", true);
     } else if (currentOp == Helper::READ_FIREPLACE_MAIN_STATUS) {
       char value[64];
       StoveProtocol::statusText(d.payload[3], d.payload[4], value, sizeof(value));
-      mqttClient.publish("edilkamin/322707E4/status/state", value);
+      mqttClient.publish("edilkamin/322707E4/status/state", value, true);
       snprintf(value, sizeof(value), "%u/%u", d.payload[4], d.payload[3]);
       publishSensor(SensorDiscovery::StatusCode, value);
     } else if (currentOp == Helper::READ_WARNING_FLAGS) {
@@ -819,12 +884,16 @@ bool processBtResponseData(byte *btData, size_t length = 32) {
       // use the validated decrypted frame for the fourth data byte.
       const byte *data = decrypted + 23;
       const bool reserve = StoveProtocol::pelletReserve(data);
-      mqttClient.publish("edilkamin/322707E4/pellet_level/state", reserve ? "Reserve" : "Ok");
+      mqttClient.publish("edilkamin/322707E4/pellet_level/state", reserve ? "Reserve" : "Ok", true);
       publishSensor(SensorDiscovery::PelletReserve, reserve ? "ON" : "OFF");
       char value[12];
       snprintf(value, sizeof(value), "%02X%02X%02X%02X", data[0], data[1], data[2], data[3]);
       publishSensor(SensorDiscovery::Warnings, value);
     }
+  }
+  if (diagnosticNext >= Diagnostics::Count && currentDiagnostic < 0 && !diagnosticBootPassDone) {
+    diagnosticBootPassDone = true;
+    diagnosticLastRefresh = millis();
   }
   return true;
 }
@@ -851,13 +920,14 @@ void mqttCallback(String topic, byte *message, unsigned int length) {
   byte btCmd[6];
   if (topic == "homeassistant/status") {
     if (msg == "online")
-      fanDiscoveryDirty = sensorDiscoveryDirty = diagnosticDiscoveryDirty = true;
+      fanDiscoveryDirty = staticDiscoveryDirty = sensorDiscoveryDirty =
+          diagnosticDiscoveryDirty = true;
   } else if (topic == "edilkamin/322707E4/diagnostics/refresh") {
-    if (msg == "PRESS") refreshDiagnostics();
+    if (msg == "PRESS") refreshDiagnostics(true);
   } else if (topic == "edilkamin/322707E4/alarm_reset/set") {
     if (msg != "PRESS" || controlTransaction.pending() || alarmReset.busy()) return;
     if (alarmReset.begin()) {
-      doBtConnect = true;
+      if (!btManualOff) doBtConnect = true;
       publishAlarmResult();
     }
   } else if (topic == "edilkamin/322707E4/fan2_mode/set" ||
@@ -868,14 +938,19 @@ void mqttCallback(String topic, byte *message, unsigned int length) {
       return;
     }
     // Also cancel a scheduled disconnect decided in the previous loop iteration.
-    doBtConnect = true;
+    if (!btManualOff) doBtConnect = true;
     if (fanRefreshStep == fanRefreshComplete && !fans.ready() && bleConnected)
       fanRefreshStep = 0;
   } else if (topic == "edilkamin/322707E4/bluetooth/set") {
-    if (msg == "ON")
+    if (msg == "ON") {
+      btManualOff = false;
       doBtConnect = true;
-    if (msg == "OFF")
+    } else if (msg == "OFF") {
+      btManualOff = true;
       doBtConnect = false;
+      bleLastSwitchOff = millis();
+      mqttClient.publish("edilkamin/322707E4/bluetooth/state", "OFF", true);
+    }
   } else if (topic == "edilkamin/322707E4/hvac_mode/set") {
     if (msg != "heat" && msg != "off") return;
     memcpy(btCmd, h.setOnOff, 6);
@@ -892,7 +967,8 @@ void mqttCallback(String topic, byte *message, unsigned int length) {
     btCmd[4] = level;
     btCmd[5] = currentPowerLevel;
     queueBtCommand(Helper::SET_FAN_1, btCmd);
-    if (bleConnected && !fan1PowerFresh && fanRefreshStep == fanRefreshComplete)
+    if (bleConnected && (!fan1PowerFresh || !fans.settingsFresh()) &&
+        fanRefreshStep == fanRefreshComplete)
       fanRefreshStep = 0;
   } else if (topic == "edilkamin/322707E4/automatic_mode/set") {
     memcpy(btCmd, h.setChangeAutoSwitch, 6);
@@ -901,12 +977,12 @@ void mqttCallback(String topic, byte *message, unsigned int length) {
     else if (msg == "OFF")
       btCmd[4] = 0;
     queueBtCommand(Helper::SET_CHANGE_AUTO_SWITCH, btCmd);
-  } else if (topic == "edilkamin/322707E4/preset_mode/set" && fan1PowerValid) {
+  } else if (topic == "edilkamin/322707E4/preset_mode/set") {
     if (msg == "Auto") {
       memcpy(btCmd, h.setChangeAutoSwitch, 6);
       btCmd[4] = 1;
       queueBtCommand(Helper::SET_CHANGE_AUTO_SWITCH, btCmd);
-    } else {
+    } else if (fan1PowerValid) {
       memcpy(btCmd, h.setWriteNewPower, 6);
       btCmd[4] = currentFan1Level;
       if (msg == "Man. P1")
@@ -922,6 +998,8 @@ void mqttCallback(String topic, byte *message, unsigned int length) {
       else
         return;
       queueBtCommand(Helper::SET_WRITE_NEW_POWER, btCmd);
+      if (bleConnected && !fan1PowerFresh && fanRefreshStep == fanRefreshComplete)
+        fanRefreshStep = 0;
     }
   } else if (topic == "edilkamin/322707E4/target_temperature/set") {
     uint16_t t;
@@ -964,6 +1042,55 @@ void mqttCallback(String topic, byte *message, unsigned int length) {
   }
 }
 
+void publishStaticDiscovery() {
+  if (!mqttClient.connected()) return;
+  bool success = true;
+  success = mqttClient.publish(
+      "homeassistant/switch/edilkamin_322707E4_automatic_mode/config",
+      h.jsonAutodiscoverAutomaticMode, true) && success;
+  success = mqttClient.publish(
+      "homeassistant/switch/edilkamin_322707E4_relax/config",
+      h.jsonAutodiscoverRelax, true) && success;
+  success = mqttClient.publish(
+      "homeassistant/switch/edilkamin_322707E4_chrono_mode/config",
+      h.jsonAutodiscoverCronoMode, true) && success;
+  success = mqttClient.publish(
+      "homeassistant/switch/edilkamin_322707E4_standby/config",
+      h.jsonAutodiscoverStandbyMode, true) && success;
+  success = mqttClient.publish(
+      "homeassistant/sensor/edilkamin_322707E4_status/config",
+      h.jsonAutodiscoverStatus, true) && success;
+  success = mqttClient.publish(
+      "homeassistant/switch/edilkamin_322707E4_bluetooth/config",
+      h.jsonAutodiscoverBluetooth, true) && success;
+  success = mqttClient.publish(
+      "homeassistant/sensor/edilkamin_322707E4_thermocouple_temp/config",
+      h.jsonAutodiscoverThermocouple, true) && success;
+  success = mqttClient.publish(
+      "homeassistant/sensor/edilkamin_322707E4_pellet_level/config",
+      h.jsonAutodiscoverPelletLevel, true) && success;
+  staticDiscoveryDirty = !success;
+}
+
+static void clearRetainedCommandTopics() {
+  static const char *const topics[] = {
+      "edilkamin/322707E4/fan_mode/set",
+      "edilkamin/322707E4/fan2_mode/set",
+      "edilkamin/322707E4/fan3_mode/set",
+      "edilkamin/322707E4/hvac_mode/set",
+      "edilkamin/322707E4/preset_mode/set",
+      "edilkamin/322707E4/target_temperature/set",
+      "edilkamin/322707E4/relax/set",
+      "edilkamin/322707E4/automatic_mode/set",
+      "edilkamin/322707E4/chrono_mode/set",
+      "edilkamin/322707E4/standby/set",
+      "edilkamin/322707E4/bluetooth/set",
+      "edilkamin/322707E4/diagnostics/refresh",
+      "edilkamin/322707E4/alarm_reset/set"};
+  for (size_t i = 0; i < sizeof(topics) / sizeof(topics[0]); ++i)
+    mqttClient.publish(topics[i], "", true);
+}
+
 // MQTT reconnect
 void mqttReconnect() {
   debug(F("Attempting MQTT connection..."));
@@ -976,57 +1103,38 @@ void mqttReconnect() {
                          "OFFLINE")) {
     mqttClient.publish("edilkamin/322707E4/bridge/availability", "ONLINE", true);
     mqttClient.publish("edilkamin/322707E4/firmware_version/state", EDILKAMIN_VERSION, true);
+    mqttClient.publish("edilkamin/322707E4/bluetooth/state",
+                       bleConnected ? "ON" : "OFF", true);
     publishFanAvailability();
-    fanDiscoveryDirty = sensorDiscoveryDirty = true;
+    fanDiscoveryDirty = staticDiscoveryDirty = sensorDiscoveryDirty =
+        diagnosticDiscoveryDirty = true;
     msLastMqttConnect = millis(); // Reset watchdog on successful connect
-    debugln(F("Connected. Subscripting to topics..."));
-    mqttClient.subscribe("edilkamin/322707E4/fan_mode/set", true);
+    // Remove stale retained command messages from older firmware releases
+    // before subscribing so reconnects never replay old stove/ignition commands.
+    clearRetainedCommandTopics();
+    debugln(F("Connected. Subscribing to topics..."));
+    mqttClient.subscribe("edilkamin/322707E4/fan_mode/set", 1);
     mqttClient.subscribe("edilkamin/322707E4/fan2_mode/set", 1);
     mqttClient.subscribe("edilkamin/322707E4/fan3_mode/set", 1);
     mqttClient.subscribe("homeassistant/status", 1);
-    mqttClient.subscribe("edilkamin/322707E4/hvac_mode/set", true);
-    mqttClient.subscribe("edilkamin/322707E4/preset_mode/set", true);
-    mqttClient.subscribe("edilkamin/322707E4/target_temperature/set", true);
-    mqttClient.subscribe("edilkamin/322707E4/relax/set", true);
-    mqttClient.subscribe("edilkamin/322707E4/automatic_mode/set", true);
-    // mqttClient.subscribe("edilkamin/322707E4/airkare/set");
-    mqttClient.subscribe("edilkamin/322707E4/chrono_mode/set", true);
-    mqttClient.subscribe("edilkamin/322707E4/standby/set", true);
-    mqttClient.subscribe("edilkamin/322707E4/bluetooth/set", true);
+    mqttClient.subscribe("edilkamin/322707E4/hvac_mode/set", 1);
+    mqttClient.subscribe("edilkamin/322707E4/preset_mode/set", 1);
+    mqttClient.subscribe("edilkamin/322707E4/target_temperature/set", 1);
+    mqttClient.subscribe("edilkamin/322707E4/relax/set", 1);
+    mqttClient.subscribe("edilkamin/322707E4/automatic_mode/set", 1);
+    mqttClient.subscribe("edilkamin/322707E4/chrono_mode/set", 1);
+    mqttClient.subscribe("edilkamin/322707E4/standby/set", 1);
+    mqttClient.subscribe("edilkamin/322707E4/bluetooth/set", 1);
     mqttClient.subscribe("edilkamin/322707E4/diagnostics/refresh", 1);
     mqttClient.subscribe("edilkamin/322707E4/alarm_reset/set", 1);
-    diagnosticDiscoveryDirty = true;
 
-    debugln("Publishing Autodiscover Config to HA...");
+    debugln(F("Publishing Autodiscover Config to HA..."));
     publishFanDiscovery();
-    mqttClient.publish(
-        "homeassistant/switch/edilkamin_322707E4_automatic_mode/config",
-        h.jsonAutodiscoverAutomaticMode, true);
-    mqttClient.publish("homeassistant/switch/edilkamin_322707E4_relax/config",
-                       h.jsonAutodiscoverRelax, true);
-    // mqttClient.publish("homeassistant/switch/edilkamin_322707E4_airkare/config",
-    // h.jsonAutodiscoverAirkare);
-    mqttClient.publish(
-        "homeassistant/switch/edilkamin_322707E4_chrono_mode/config",
-        h.jsonAutodiscoverCronoMode, true);
-    mqttClient.publish("homeassistant/switch/edilkamin_322707E4_standby/config",
-                       h.jsonAutodiscoverStandbyMode, true);
-    mqttClient.publish("homeassistant/sensor/edilkamin_322707E4_status/config",
-                       h.jsonAutodiscoverStatus, true);
-    mqttClient.publish(
-        "homeassistant/switch/edilkamin_322707E4_bluetooth/config",
-        h.jsonAutodiscoverBluetooth, true);
-    mqttClient.publish(
-        "homeassistant/sensor/edilkamin_322707E4_thermocouple_temp/config",
-        h.jsonAutodiscoverThermocouple, true);
-    mqttClient.publish(
-        "homeassistant/sensor/edilkamin_322707E4_pellet_level/config",
-        h.jsonAutodiscoverPelletLevel, true);
+    publishStaticDiscovery();
   } else {
     debug(F("failed, rc="));
-    debug(mqttClient.state());
+    debugln(mqttClient.state());
   }
-  //}
 }
 
 static uint8_t btDataBuffer[BleFrame::MaxSize];
@@ -1035,10 +1143,9 @@ static portMUX_TYPE bleBufferMux = portMUX_INITIALIZER_UNLOCKED;
 
 static void bleNotifyCallback(BLERemoteCharacteristic *pBLERemoteCharacteristic,
                               uint8_t *pData, size_t length, bool isNotify) {
-  if (!bleRequestPending || !BleFrame::notificationSizeValid(length, lastBtCommand))
-    return;
   portENTER_CRITICAL(&bleBufferMux);
-  if (!btResponse) {
+  if (bleRequestPending && !btResponse &&
+      BleFrame::notificationSizeValid(length, lastBtCommand)) {
     memcpy(btDataBuffer, pData, length);
     btDataLength = length;
     btResponse = true;
@@ -1052,25 +1159,58 @@ class MyClientCallback : public BLEClientCallbacks {
   void onDisconnect(BLEClient *pclient) {
     bleConnected = false;
     bleDisconnected = true;
-    debugln();
-    debugln(F("BLE disconnected..."));
   }
 };
 
 static MyClientCallback myClientCallback;
 
+static void bleScanCompleteCallback(BLEScanResults) {
+  bleScanRunning = false;
+}
+
+static void startBleScan() {
+  if (bleScanRunning) return;
+  BLEScan *pBLEScan = BLEDevice::getScan();
+  if (pBLEScan->isScanning()) {
+    bleScanRunning = true;
+    return;
+  }
+  bleScanRunning = true;
+  msLastBleAttempt = millis();
+  if (pBLEScan->start(5, bleScanCompleteCallback, false)) {
+    bleScanFailures = 0;
+  } else {
+    bleScanRunning = false;
+    if (++bleScanFailures >= 5) {
+      debugln(F("BLE scan failed repeatedly - ESP Restart..."));
+      ESP.restart();
+    }
+  }
+}
+
 bool connectToServer() {
+  BLEAddress targetAddress;
+  bool haveAddress = false;
+  portENTER_CRITICAL(&bleBufferMux);
+  if (hasCachedBleAddress) {
+    targetAddress = cachedBleAddress;
+    haveAddress = true;
+  }
+  portEXIT_CRITICAL(&bleBufferMux);
+  if (!haveAddress) return false;
+
   debug(F("Forming a connection to "));
-  debugln(myDevice->getAddress().toString().c_str());
+  debugln(targetAddress.toString().c_str());
 
   if (pClient == nullptr) {
     pClient = BLEDevice::createClient();
     debugln(F(" - Created client"));
-    pClient->setClientCallbacks(&myClientCallback);
+    pClient->setClientCallbacks(&myClientCallback, false);
+    pClient->setConnectTimeout(5); // 5s instead of 30s default (keeps MQTT alive)
   }
 
   // Connect to the remote BLE Server.
-  if (!pClient->connect(myDevice)) {
+  if (!pClient->connect(targetAddress)) {
     debugln(F(" - Failed to connect to server"));
     return false;
   }
@@ -1092,18 +1232,22 @@ bool connectToServer() {
   pRemoteCharacteristicRead = pRemoteService->getCharacteristic(charUUIDRead);
   if (pRemoteCharacteristicWrite == nullptr ||
       pRemoteCharacteristicRead == nullptr) {
-    debug(F("Failed to find our characteristic UUID: "));
-    // debugln(charUUIDWrite.toString().c_str());
+    debugln(F("Failed to find our characteristic UUID"));
     pClient->disconnect();
     return false;
   }
   debugln(F(" - Found our characteristic"));
 
-  if (pRemoteCharacteristicRead->canNotify()) {
-    pRemoteCharacteristicRead->subscribe(true, bleNotifyCallback, false);
+  if (!pRemoteCharacteristicRead->canNotify() ||
+      !pRemoteCharacteristicRead->subscribe(true, bleNotifyCallback, false)) {
+    debugln(F("Failed to subscribe to read characteristic"));
+    pClient->disconnect();
+    return false;
   }
 
   bleConnected = true;
+  bleDisconnectRequested = false;
+  bleDirectConnectFailures = 0;
   bleMtu = pClient->getMTU();
   operatingStateKnown = false;
   publishAlarmAvailability();
@@ -1117,8 +1261,7 @@ bool connectToServer() {
   btResponse = false;
   bleRequestPending = false;
   status = CHECK_BT_WRITE_QUEUE;
-  debugln(F("Publishing Online-state to HA..."));
-  mqttClient.publish("edilkamin/322707E4/availability/state", "ONLINE", true);
+  mqttClient.publish("edilkamin/322707E4/bluetooth/state", "ON", true);
   return true;
 }
 
@@ -1128,16 +1271,17 @@ bool connectToServer() {
  */
 class MyAdvertisedDeviceCallbacks : public BLEAdvertisedDeviceCallbacks {
   void onResult(BLEAdvertisedDevice *advertisedDevice) {
-    debug(F("BLE Advertised Device found: "));
-    debugln(advertisedDevice->toString().c_str());
-
     if (advertisedDevice->haveServiceUUID() &&
         advertisedDevice->isAdvertisingService(serviceUUID)) {
+      const BLEAddress addr = advertisedDevice->getAddress();
       BLEDevice::getScan()->stop();
-      myDevice = advertisedDevice; /** Just save the reference now, no need to
-                                      copy the object */
+      portENTER_CRITICAL(&bleBufferMux);
+      cachedBleAddress = addr;
+      hasCachedBleAddress = true;
+      bleDirectConnectFailures = 0;
       bleDoConnect = true;
-      bleDoScan = true;
+      bleScanRunning = false;
+      portEXIT_CRITICAL(&bleBufferMux);
     }
   }
 };
@@ -1186,12 +1330,12 @@ void setup() {
         DeserializationError error = deserializeJson(json, configFile);
         if (!error) {
           Serial.println("\nparsed json");
-          strcpy(mqtt_server, json["mqtt_server"]);
-          strcpy(mqtt_port, json["mqtt_port"]);
-          strcpy(mqtt_user, json["mqtt_user"]);
-          strcpy(mqtt_pass, json["mqtt_pass"]);
-          strcpy(ntp_server, json["ntp_server"]);
-          strcpy(ntp_offset, json["ntp_offset"]);
+          strlcpy(mqtt_server, json["mqtt_server"] | "", sizeof(mqtt_server));
+          strlcpy(mqtt_port, json["mqtt_port"] | "1883", sizeof(mqtt_port));
+          strlcpy(mqtt_user, json["mqtt_user"] | "", sizeof(mqtt_user));
+          strlcpy(mqtt_pass, json["mqtt_pass"] | "", sizeof(mqtt_pass));
+          strlcpy(ntp_server, json["ntp_server"] | "pool.ntp.org", sizeof(ntp_server));
+          strlcpy(ntp_offset, json["ntp_offset"] | "7200", sizeof(ntp_offset));
         } else {
           Serial.println("failed to load json config");
         }
@@ -1203,17 +1347,24 @@ void setup() {
   }
 
   WiFiManagerParameter custom_mqtt_server("server", "mqtt server", mqtt_server,
-                                          40);
-  WiFiManagerParameter custom_mqtt_port("port", "mqtt port", mqtt_port, 6);
-  WiFiManagerParameter custom_mqtt_user("user", "mqtt user", mqtt_user, 32);
-  WiFiManagerParameter custom_mqtt_pass("pass", "mqtt pass", mqtt_pass, 32);
-  WiFiManagerParameter custom_ntp_server("ntp", "ntp server", ntp_server, 40);
+                                          sizeof(mqtt_server) - 1);
+  WiFiManagerParameter custom_mqtt_port("port", "mqtt port", mqtt_port,
+                                        sizeof(mqtt_port) - 1);
+  WiFiManagerParameter custom_mqtt_user("user", "mqtt user", mqtt_user,
+                                        sizeof(mqtt_user) - 1);
+  // Never render the saved MQTT password in cleartext into the open config AP HTML.
+  WiFiManagerParameter custom_mqtt_pass("pass", "mqtt pass", "",
+                                        sizeof(mqtt_pass) - 1,
+                                        "type=\"password\" placeholder=\"(unchanged if empty)\"");
+  WiFiManagerParameter custom_ntp_server("ntp", "ntp server", ntp_server,
+                                         sizeof(ntp_server) - 1);
   WiFiManagerParameter custom_ntp_offset("ntp_offset", "ntp offset", ntp_offset,
-                                         6);
+                                         sizeof(ntp_offset) - 1);
 
   WiFiManager wifiManager;
 
   wifiManager.setSaveConfigCallback(saveConfigCallback);
+  wifiManager.setConfigPortalTimeout(180); // Recover automatically after power outages
   wifiManager.addParameter(&custom_mqtt_server);
   wifiManager.addParameter(&custom_mqtt_port);
   wifiManager.addParameter(&custom_mqtt_user);
@@ -1231,14 +1382,21 @@ void setup() {
     delay(5000);
   }
 
+  // If Wi-Fi connected but MQTT server has never been configured, open portal briefly.
+  if (custom_mqtt_server.getValue()[0] == '\0' && mqtt_server[0] == '\0') {
+    Serial.println("MQTT server not configured; opening config portal");
+    wifiManager.startConfigPortal("Edilkamin_BT_AP");
+  }
+
   Serial.println("connected.");
 
-  strcpy(mqtt_server, custom_mqtt_server.getValue());
-  strcpy(mqtt_port, custom_mqtt_port.getValue());
-  strcpy(mqtt_user, custom_mqtt_user.getValue());
-  strcpy(mqtt_pass, custom_mqtt_pass.getValue());
-  strcpy(ntp_server, custom_ntp_server.getValue());
-  strcpy(ntp_offset, custom_ntp_offset.getValue());
+  strlcpy(mqtt_server, custom_mqtt_server.getValue(), sizeof(mqtt_server));
+  strlcpy(mqtt_port, custom_mqtt_port.getValue(), sizeof(mqtt_port));
+  strlcpy(mqtt_user, custom_mqtt_user.getValue(), sizeof(mqtt_user));
+  if (custom_mqtt_pass.getValue()[0] != '\0')
+    strlcpy(mqtt_pass, custom_mqtt_pass.getValue(), sizeof(mqtt_pass));
+  strlcpy(ntp_server, custom_ntp_server.getValue(), sizeof(ntp_server));
+  strlcpy(ntp_offset, custom_ntp_offset.getValue(), sizeof(ntp_offset));
 
   if (shouldSaveConfig) {
     Serial.println("saving config");
@@ -1253,20 +1411,26 @@ void setup() {
     File configFile = LittleFS.open("/config.json", "w");
     if (!configFile) {
       Serial.println("failed to open config file for writing");
+    } else {
+      serializeJson(json, configFile);
+      configFile.close();
+      Serial.println("config saved");
     }
-
-    serializeJson(json, configFile);
-    configFile.close();
-    Serial.println("config saved");
   }
 
+  int mqttPortNum = atoi(mqtt_port);
+  if (mqttPortNum <= 0 || mqttPortNum > 65535) mqttPortNum = 1883;
+
   h.getNtpTime(ntp_server, atol(ntp_offset));
+#if DEBUG == 2
   TelnetStream.begin();
-  mqttClient.setServer(mqtt_server, atoi(mqtt_port));
+#endif
+  mqttClient.setServer(mqtt_server, static_cast<uint16_t>(mqttPortNum));
   mqttClient.setBufferSize(2048);
+  mqttClient.setSocketTimeout(5);
   mqttClient.setCallback(mqttCallback);
   msLastMqttConnect = millis(); // Reset MQTT watchdog timer
-  msLastBleConnect = millis();
+  msLastMqttAttempt = msLastMqttConnect - mqttReconnectInterval;
   BLEDevice::init("");
   BLEDevice::setMTU(300);
   BLEScan *pBLEScan = BLEDevice::getScan();
@@ -1274,13 +1438,16 @@ void setup() {
   pBLEScan->setInterval(1349);
   pBLEScan->setWindow(449);
   pBLEScan->setActiveScan(true);
-  pBLEScan->start(5, false);
+  startBleScan();
 }
 
 void loop() {
   currentMillis = millis();
   if (bleDisconnected) {
     bleDisconnected = false;
+    bleDisconnectRequested = false;
+    debugln();
+    debugln(F("BLE disconnected..."));
     if (bleRequestPending) handleBtFailure();
     controlTransaction.cancel();
     fans.failWrite();
@@ -1297,9 +1464,12 @@ void loop() {
       invalidateDiagnostic(static_cast<unsigned>(currentDiagnostic));
       currentDiagnostic = -1;
     }
+    if (mqttClient.connected())
+      mqttClient.publish("edilkamin/322707E4/bluetooth/state", "OFF", true);
     status = START;
   }
 
+#if DEBUG == 2
   // Telnet-Terminal
   switch (TelnetStream.read()) {
   case 'c':
@@ -1308,22 +1478,18 @@ void loop() {
     TelnetStream.stop();
     break;
   }
+#endif
 
-  // BLE Watchdog - Restart ESP if no connect for 5min
-  if (!bleConnected) {
-    if (currentMillis - msLastBleConnect >= bleConnectTimeout) {
-      debugln(F("BLE not connected watchdog triggered - ESP Restart..."));
-      ESP.restart();
-    }
-  } else {
-    msLastBleConnect = currentMillis;
-  }
-
-  // MQTT Watchdog - Restart ESP if no connect to MQTT-Server
+  // MQTT Watchdog - Reconnect with backoff; restart ESP only after prolonged outage
   if (!mqttClient.loop() || !mqttClient.connected()) {
-    mqttReconnect();
+    if (mqtt_server[0] != '\0' &&
+        currentMillis - msLastMqttAttempt >= mqttReconnectInterval) {
+      msLastMqttAttempt = currentMillis;
+      mqttReconnect();
+      currentMillis = millis();
+    }
     if (!mqttClient.connected() &&
-        (currentMillis - msLastMqttConnect >= connectTimeout)) {
+        (currentMillis - msLastMqttConnect >= mqttWatchdogTimeout)) {
       msLastMqttConnect = currentMillis;
       debugln(F("MQTT not connected watchdog triggered - ESP Restart..."));
       ESP.restart();
@@ -1336,44 +1502,73 @@ void loop() {
     if (sensorValid[i] && currentMillis - sensorUpdated[i] >= sensorMaxAge)
       invalidateSensor(static_cast<SensorDiscovery::Id>(i));
   for (unsigned i = 0; i < Diagnostics::Count; ++i)
-    if (diagnosticValid[i] && currentMillis - diagnosticUpdated[i] >= sensorMaxAge)
+    if (diagnosticValid[i] && Diagnostics::fields[i].kind != Diagnostics::Text &&
+        currentMillis - diagnosticUpdated[i] >= sensorMaxAge)
       invalidateDiagnostic(i);
   if (diagnosticNext >= Diagnostics::Count && bleConnected &&
       currentMillis - diagnosticLastRefresh >= 5UL * 60 * 1000)
-    refreshDiagnostics();
+    refreshDiagnostics(false);
   if (operatingStateKnown && currentMillis - operatingStateUpdated >= sensorMaxAge) {
     operatingStateKnown = false;
     publishAlarmAvailability();
   }
-  if (diagnosticDiscoveryDirty && mqttClient.connected())
-    publishDiagnosticDiscovery();
-  if (sensorDiscoveryDirty && mqttClient.connected())
-    publishSensorDiscovery();
-
-  if (fanDiscoveryDirty && mqttClient.connected())
-    publishFanDiscovery();
-
-  if (bleDoConnect == true) {
-    if (connectToServer()) {
-      debugln(F("We are now connected to the BLE Server."));
-      mqttClient.publish("edilkamin/322707E4/bluetooth/state", "ON");
-    } else
-      debugln(F("Failed to connect to the MQTT-Server; there is nothing more "
-                "we will do."));
-    bleDoConnect = false;
+  if (mqttClient.connected()) {
+    if (staticDiscoveryDirty)
+      publishStaticDiscovery();
+    if (diagnosticDiscoveryDirty) {
+      publishDiagnosticDiscovery();
+    } else {
+      for (unsigned i = 0; i < Diagnostics::Count; ++i) {
+        if (!diagnosticDirty[i]) continue;
+        char topic[120];
+        bool ok = true;
+        if (diagnosticSeen[i] && diagnosticValid[i]) {
+          DiagnosticDiscovery::topic(topic, sizeof(topic), i, "state");
+          ok = mqttClient.publish(topic, diagnosticValues[i], true) && ok;
+        }
+        DiagnosticDiscovery::topic(topic, sizeof(topic), i, "availability");
+        ok = mqttClient.publish(topic, diagnosticValid[i] && ok ? "ONLINE" : "OFFLINE", true) && ok;
+        diagnosticDirty[i] = !ok;
+      }
+      if (alarmResultDirty)
+        alarmResultDirty = !mqttClient.publish(
+            "edilkamin/322707E4/alarm_reset_result/state", alarmResetResult, true);
+      if (alarmAvailabilityDirty)
+        publishAlarmAvailability();
+    }
+    if (sensorDiscoveryDirty)
+      publishSensorDiscovery();
+    if (fanDiscoveryDirty)
+      publishFanDiscovery();
   }
 
-  if (!doBtConnect && bleConnected) {
-    if (pClient->isConnected()) {
-      pClient->disconnect();
-      // mqttClient.publish("edilkamin/322707E4/availability/state",
-      // "OFFLINE", true);
-      mqttClient.publish("edilkamin/322707E4/bluetooth/state", "OFF", true);
+  if (bleDoConnect && !btManualOff) {
+    bleDoConnect = false;
+    msLastBleAttempt = currentMillis;
+    if (connectToServer()) {
+      debugln(F("We are now connected to the BLE Server."));
+    } else {
+      ++bleDirectConnectFailures;
+      debugln(F("Failed to connect to the BLE-Server."));
     }
-  } else if (!bleConnected && doBtConnect) {
-    BLEDevice::getScan()->start(5, false);
-    mqttClient.publish("edilkamin/322707E4/bluetooth/state", "ON", true);
-    status = START;
+    currentMillis = millis();
+  }
+
+  if ((!doBtConnect || btManualOff) && bleConnected) {
+    if (!bleDisconnectRequested && pClient != nullptr && pClient->isConnected()) {
+      bleDisconnectRequested = true;
+      pClient->disconnect();
+      if (mqttClient.connected())
+        mqttClient.publish("edilkamin/322707E4/bluetooth/state", "OFF", true);
+    }
+  } else if (!bleConnected && doBtConnect && !btManualOff && !bleScanRunning) {
+    if (hasCachedBleAddress && bleDirectConnectFailures < 3) {
+      if (currentMillis - msLastBleAttempt >= bleRetryInterval) {
+        bleDoConnect = true;
+      }
+    } else if (currentMillis - msLastBleAttempt >= bleScanRetryInterval) {
+      startBleScan();
+    }
   }
 
   switch (status) {
@@ -1404,7 +1599,8 @@ void loop() {
       status = START;
     } else if (bleConnected) {
       status = DO_NEXT_QUERY;
-    } else if (!bleConnected && currentMillis - bleLastSwitchOff >= bleOffTime) {
+    } else if (!bleConnected && !btManualOff &&
+               currentMillis - bleLastSwitchOff >= bleOffTime) {
       debugln(F("Bluetooth wake up..."));
       status = DO_NEXT_QUERY;
     } else if (!bleConnected) {
@@ -1416,8 +1612,10 @@ void loop() {
       status = BT_WRITE_REQUEST;
     else {
       status = BT_CONNECT_CHECK;
-      doBtConnect = true;
-      bleLastConnect = currentMillis;
+      if (!btManualOff) {
+        doBtConnect = true;
+        bleLastConnect = currentMillis;
+      }
     }
     break;
   case BT_WRITE_REQUEST:
@@ -1440,7 +1638,7 @@ void loop() {
       // Read replies contain no register address. Reset the link before the
       // next request so a delayed reply cannot confirm a different shared read.
       // Writes are not blindly repeated after an uncertain acknowledgement.
-      pClient->disconnect();
+      if (pClient != nullptr) pClient->disconnect();
       status = START;
     }
     break;

@@ -106,75 +106,25 @@ public:
     byte padding[4] = {0x04, 0x04, 0x04, 0x04};
   };
 
-  const byte readBoilerSet[6] PROGMEM = {1, 3, 2, 238, 0, 1};
-  const byte readStoveType[6] PROGMEM = {1, 3, 5, 221, 0, 1};
-  const byte readBoilerTemperature[6] PROGMEM = {1, 3, 2, 181, 0, 1};
   const byte readThermocoupleTemperature[6] PROGMEM = {1, 3, 2, 187, 0, 1};
-  const byte readPufferTemperature[6] PROGMEM = {1, 3, 2, 182, 0, 1};
-  const byte readSaniBoilerTemperature[6] PROGMEM = {1, 3, 2, 184, 0, 1};
-  const byte readBoilerBottomTemperature[6] PROGMEM = {1, 3, 2, 186, 0, 1};
-  const byte readDateTime[6] PROGMEM = {1, 3, 3, 22, 0, 4};
-  const byte readWebTime[6] PROGMEM = {1, 3, 5, 56, 0, 1};
-  const byte readEasyTimerTime[6] PROGMEM = {1, 3, 3, 27, 0, 1};
   const byte readAlarm[6] PROGMEM = {1, 3, 2, 230, 0, 1};
-  const byte readTotalAlarms[6] PROGMEM = {1, 3, 3, 58, 0, 1};
-  const byte readAlarmLogs1[6] PROGMEM = {1, 3, 3, 60, 0, 100};
-  const byte readAlarmLogs2[6] PROGMEM = {1, 3, 3, 160, 0, 100};
-  const byte readAlarmLogs3[6] PROGMEM = {1, 3, 4, 4, 0, 100};
-  const byte readAlarmLogs4[6] PROGMEM = {1, 3, 4, 104, 0, 100};
   const byte readAutomatic[6] PROGMEM = {1, 3, 5, 35, 0, 1};
   const byte readTemperature[6] PROGMEM = {1, 3, 5, 37, 0, 1};
   const byte readPower[6] PROGMEM = {1, 3, 5, 41, 0, 1};
-  const byte readFumesTemperatureOff[6] PROGMEM = {1, 3, 5, 168, 0, 1};
-  const byte readFanMachine[6] PROGMEM = {1, 3, 2, 231, 0, 1};
-  const byte readFan23Machine[6] PROGMEM = {1, 3, 2, 232, 0, 1};
   const byte readFan[6] PROGMEM = {1, 3, 5, 41, 0, 1};
   const byte readFan23[6] PROGMEM = {1, 3, 5, 42, 0, 1};
   const byte readRelax[6] PROGMEM = {1, 3, 5, 43, 0, 1};
   const byte readFireplaceCommands[6] PROGMEM = {1, 3, 3, 28, 0, 1};
   const byte readFireplaceStoveStatus[6] PROGMEM = {1, 3, 2, 229, 0, 1};
-  const byte readFireplaceCurrentPower[6] PROGMEM = {1, 3, 2, 231, 0, 1};
-  const byte readPelletSensor[6] PROGMEM = {1, 3, 5, 46, 0, 1};
   const byte readWarningFlags[6] PROGMEM = {1, 3, 2, 244, 0, 2};
-  const byte readPelletRemaining[6] PROGMEM = {1, 3, 2, 236, 0, 1};
   const byte readNumberFan[6] PROGMEM = {1, 3, 5, 72, 0, 1};
-  const byte readFan1_2Env[6] PROGMEM = {1, 3, 5, 73, 0, 1};
-  const byte readFan3Env[6] PROGMEM = {1, 3, 5, 74, 0, 1};
-  const byte readStats[6] PROGMEM = {1, 3, 2, 194, 0, 1};
   const byte readMainEnvTemp[6] PROGMEM = {1, 3, 2, 233, 0, 1};
   const byte readCanalized2[6] PROGMEM = {1, 3, 2, 234, 0, 1};
-  const byte readTempCanalized2[6] PROGMEM = {1, 3, 5, 38, 0, 1};
-  const byte readTempCanalized3[6] PROGMEM = {1, 3, 2, 39, 0, 1};
   const byte readCanalized3[6] PROGMEM = {1, 3, 2, 235, 0, 1};
-  const byte readData[6] PROGMEM = {1, 3, 3, 52, 0, 6};
   const byte readStandbyStatus[6] PROGMEM = {1, 3, 5, 44, 0, 1};
-  const byte readStandbyStartTime[6] PROGMEM = {1, 3, 2, 252, 0, 1};
-  const byte readStandbyTimer[6] PROGMEM = {1, 3, 5, 45, 0, 1};
-  const byte readMotherboardSerial[6] PROGMEM = {1, 3, 0, 10, 0, 8};
-  const byte readMotherboardName[6] PROGMEM = {1, 3, 0, 18, 0, 8};
-  const byte readMotherboardBootloader[6] PROGMEM = {1, 3, 0, 26, 0, 8};
-  const byte readMotherboardBLVersion[6] PROGMEM = {1, 3, 0, 34, 0, 8};
-  const byte readMotherboardApplication[6] PROGMEM = {1, 3, 0, 42, 0, 8};
-  const byte readMotherboardAppVersion[6] PROGMEM = {1, 3, 0, 50, 0, 8};
-  const byte readRemoteControlSerial[6] PROGMEM = {1, 3, 0, 60, 0, 8};
-  const byte readRemoteControlName[6] PROGMEM = {1, 3, 0, 118, 0, 8};
-  const byte readDisplayIdro[6] PROGMEM = {1, 3, 2, 88, 0, 8};
-  const byte readEmergencyPannelVersion[6] PROGMEM = {1, 3, 0, 100, 0, 8};
-  const byte readComandVersion[6] PROGMEM = {1, 3, 0, 150, 0, 8};
-  const byte readComandEmergencyVersion[6] PROGMEM = {1, 3, 2, 38, 0, 8};
-  const byte readTemperatureFormat[6] PROGMEM = {1, 3, 5, 36, 0, 1};
-  const byte readChronoData[6] PROGMEM = {1, 3, 4, 206, 0, 42};
-  const byte readChronoPowerData[6] PROGMEM = {1, 3, 4, 248, 0, 42};
   const byte readOnOffChrono[6] PROGMEM = {1, 3, 5, 34, 0, 1};
-  const byte readEconomyTemperature[6] PROGMEM = {1, 3, 4, 204, 0, 1};
-  const byte readComfortTemperature[6] PROGMEM = {1, 3, 4, 205, 0, 1};
   const byte readFireplaceMainStatus[6] PROGMEM = {1, 3, 2, 228, 0, 1};
   // set
-  const byte setTemperatureEconomy[6] PROGMEM = {1,   6, 4,
-                                                 204, 0, 2}; // B5: 0,1; B6:2,3
-  const byte setTemperatureComfort[6] PROGMEM = {1,   6, 4,
-                                                 205, 0, 2}; // B5: 0,1; B6:2,3
-  const byte setEasyTime[6] PROGMEM = {1, 6, 3, 27, 0, 2};   // B5: 0,1; B6:2,3
   const byte setOnOffChrono[6] PROGMEM = {
       1, 6, 5, 34, 0, 0}; // B5 = preserved ChronoProgram; B6: 0=off, 1=on
   const byte setRelaxStatus[6] PROGMEM = {
@@ -184,20 +134,6 @@ public:
   // Both fans share 0x052A: high byte = Fan3, low byte = Fan2.
   const byte setFan2[6] PROGMEM = {1, 6, 5, 42, 0, 0};
   const byte setFan3[6] PROGMEM = {1, 6, 5, 42, 0, 0};
-  const byte setCanalizedTemperature[6] PROGMEM = {
-      1, 6, 5, 38, 0, 2}; // B4: 38,39; B5: 0,1; B6:2,3
-  const byte setAirKare[6] PROGMEM = {
-      1,  6, 3,
-      28, 0, 0}; // B5: not set, so assume 0?; B6: not set, so assume 0?
-  const byte setContinueCoclea[6] PROGMEM = {1,  6, 5,
-                                             46, 0, 0}; // B5: 0,1; B6: 0,1
-  const byte setBleRegister[6] PROGMEM = {1, 6, 5, 56, 0, 0};  // B6: unknown
-  const byte setChargeCoclea[6] PROGMEM = {1, 6, 3, 28, 0, 0}; // B5: ?, B6: 0,1
-  const byte setStandbyTime[6] PROGMEM = {1,  6, 5,
-                                          45, 0, 0}; // B5: 0,1; B6: 0,1
-  const byte setSweep[6] PROGMEM = {1, 6, 3, 28, 0, 0};
-  const byte setTemperatureFormat[6] PROGMEM = {1,  6, 5,
-                                                36, 0, 0}; // B5: ?; B6: 0,1
   const byte setStandbyStatus[6] PROGMEM = {1, 6, 5, 44, 0, 0}; // B5: 0/1; B6: always 0
   const byte setWriteNewTemperature[6] PROGMEM = {
       1, 6, 5, 37, 0, 0}; // B4: 37,38,39; B5: ?; B6: ?
@@ -211,8 +147,8 @@ public:
   const char *jsonAutodiscover PROGMEM =
       "{\"name\": \"Edilkamin\",\"unique_id\": "
       "\"322707E4_edilkamin_climate\",\"icon\": \"mdi:gas-burner\", "
-      "\"optimistic\": \"true\", \"availability\": {\"topic\": "
-      "\"edilkamin/322707E4/availability/state\",\"payload_available\": "
+      "\"optimistic\": false, \"availability\": {\"topic\": "
+      "\"edilkamin/322707E4/bridge/availability\",\"payload_available\": "
       "\"ONLINE\",\"payload_not_available\": "
       "\"OFFLINE\"},\"fan_mode_command_topic\": "
       "\"edilkamin/322707E4/fan_mode/set\",\"fan_mode_state_topic\": "
@@ -224,8 +160,8 @@ public:
       "\"edilkamin/322707E4/preset_mode/set\",\"preset_mode_state_topic\": "
       "\"edilkamin/322707E4/preset_mode/state\",\"preset_modes\": "
       "[\"Auto\",\"Man. P1\",\"Man. P2\",\"Man. P3\",\"Man. P4\",\"Man. "
-      "P5\"],\"min_temp\": 15,\"max_temp\": 30,\"precision\": 0.5,\"retain\": "
-      "true,\"temperature_command_topic\": "
+      "P5\"],\"min_temp\": 5,\"max_temp\": 35,\"precision\": 0.5,\"retain\": "
+      "false,\"temperature_command_topic\": "
       "\"edilkamin/322707E4/target_temperature/"
       "set\",\"temperature_state_topic\": "
       "\"edilkamin/322707E4/target_temperature/"
@@ -236,57 +172,53 @@ public:
   const char *jsonAutodiscoverRelax PROGMEM =
       "{\"name\": \"Relax\",\"unique_id\": "
       "\"322707E4_edilkamin_relax\",\"icon\": "
-      "\"mdi:volume-off\",\"optimistic\": \"true\", \"device\": "
+      "\"mdi:volume-off\",\"optimistic\": true, \"device\": "
       "{\"identifiers\": [\"322707E4\"] },\"availability\": {\"topic\": "
-      "\"edilkamin/322707E4/availability/state\",\"payload_available\": "
+      "\"edilkamin/322707E4/bridge/availability\",\"payload_available\": "
       "\"ONLINE\",\"payload_not_available\": \"OFFLINE\"},\"command_topic\": "
       "\"edilkamin/322707E4/relax/set\",\"state_topic\": "
-      "\"edilkamin/322707E4/relax/state\", \"retain\": true}";
-  // const char *jsonAutodiscoverAirkare PROGMEM = "{\"name\":
-  // \"Airkare\",\"unique_id\": \"322707E4_edilkamin_airkare\",\"device\":
-  // {\"identifiers\": [\"322707E4\"] },\"availability\": {\"topic\":
-  // \"edilkamin/322707E4/availability/state\",\"payload_available\":
-  // \"ONLINE\",\"payload_not_available\": \"OFFLINE\"},\"command_topic\":
-  // \"edilkamin/322707E4/airkare/set\",\"state_topic\":
-  // \"edilkamin/322707E4/airkare/state\", \"retain\": true}";
+      "\"edilkamin/322707E4/relax/state\", \"retain\": false}";
   const char *jsonAutodiscoverCronoMode PROGMEM =
       "{\"name\": \"Chrono\",\"unique_id\": "
       "\"322707E4_edilkamin_chrono_mode\",\"icon\": "
-      "\"mdi:clock-outline\",\"optimistic\": \"true\", \"device\": "
+      "\"mdi:clock-outline\",\"optimistic\": true, \"device\": "
       "{\"identifiers\": [\"322707E4\"] },\"availability\": {\"topic\": "
-      "\"edilkamin/322707E4/availability/state\",\"payload_available\": "
+      "\"edilkamin/322707E4/bridge/availability\",\"payload_available\": "
       "\"ONLINE\",\"payload_not_available\": \"OFFLINE\"},\"command_topic\": "
       "\"edilkamin/322707E4/chrono_mode/set\",\"state_topic\": "
-      "\"edilkamin/322707E4/chrono_mode/state\", \"retain\": true}";
+      "\"edilkamin/322707E4/chrono_mode/state\", \"retain\": false}";
   const char *jsonAutodiscoverStandbyMode PROGMEM =
       "{\"name\": \"Standby\",\"unique_id\": "
       "\"322707E4_edilkamin_standby\",\"icon\": \"mdi:sleep\",\"optimistic\": "
-      "\"true\", \"device\": {\"identifiers\": [\"322707E4\"] "
+      "true, \"device\": {\"identifiers\": [\"322707E4\"] "
       "},\"availability\": {\"topic\": "
-      "\"edilkamin/322707E4/availability/state\",\"payload_available\": "
+      "\"edilkamin/322707E4/bridge/availability\",\"payload_available\": "
       "\"ONLINE\",\"payload_not_available\": \"OFFLINE\"},\"command_topic\": "
       "\"edilkamin/322707E4/standby/set\",\"state_topic\": "
-      "\"edilkamin/322707E4/standby/state\", \"retain\": true}";
+      "\"edilkamin/322707E4/standby/state\", \"retain\": false}";
   const char *jsonAutodiscoverStatus PROGMEM =
       "{\"name\":\"Status\",\"unique_id\":\"322707E4_edilkamin_status\","
-      "\"icon\": \"mdi:state-machine\", \"optimistic\": \"true\", \"device\":{ "
+      "\"icon\": \"mdi:state-machine\", \"device\":{ "
       "\"identifiers\":[ \"322707E4\" ]},\"availability\":{ "
-      "\"topic\":\"edilkamin/322707E4/availability/state\", "
+      "\"topic\":\"edilkamin/322707E4/bridge/availability\", "
       "\"payload_available\":\"ONLINE\", "
       "\"payload_not_available\":\"OFFLINE\"},\"state_topic\":\"edilkamin/"
       "322707E4/status/state\"}";
   const char *jsonAutodiscoverBluetooth PROGMEM =
       "{\"name\": \"Bluetooth connect\",\"unique_id\": "
       "\"322707E4_edilkamin_bluetooth\",\"icon\": \"mdi:bluetooth\", "
-      "\"device\": {\"identifiers\": [\"322707E4\"]},\"command_topic\": "
+      "\"optimistic\": true, \"device\": {\"identifiers\": [\"322707E4\"]},"
+      "\"availability\": {\"topic\": \"edilkamin/322707E4/bridge/availability\","
+      "\"payload_available\": \"ONLINE\",\"payload_not_available\": \"OFFLINE\"},"
+      "\"command_topic\": "
       "\"edilkamin/322707E4/bluetooth/set\",\"state_topic\": "
-      "\"edilkamin/322707E4/bluetooth/state\",\"retain\": true}";
+      "\"edilkamin/322707E4/bluetooth/state\",\"retain\": false}";
   const char *jsonAutodiscoverThermocouple PROGMEM =
       "{\"name\": \"Exhaust Temperature\",\"unique_id\": "
       "\"322707E4_edilkamin_thermocouple_temperature\",\"device_class\": "
       "\"temperature\",\"unit_of_measurement\": \"°C\",\"device\": "
       "{\"identifiers\": [\"322707E4\"]},\"availability\": {\"topic\": "
-      "\"edilkamin/322707E4/availability/state\",\"payload_available\": "
+      "\"edilkamin/322707E4/bridge/availability\",\"payload_available\": "
       "\"ONLINE\",\"payload_not_available\": \"OFFLINE\"},\"state_topic\": "
       "\"edilkamin/322707E4/thermocouple_temperature/state\"}";
   const char *jsonAutodiscoverPelletLevel PROGMEM =
@@ -294,29 +226,26 @@ public:
       "Level\",\"unique_id\":\"322707E4_edilkamin_pellet_level\",\"icon\": "
       "\"mdi:grain\", \"device\":{ \"identifiers\":[ \"322707E4\" "
       "]},\"availability\":{ "
-      "\"topic\":\"edilkamin/322707E4/availability/state\", "
+      "\"topic\":\"edilkamin/322707E4/bridge/availability\", "
       "\"payload_available\":\"ONLINE\", "
       "\"payload_not_available\":\"OFFLINE\"},\"state_topic\":\"edilkamin/"
       "322707E4/pellet_level/state\"}";
   const char *jsonAutodiscoverAutomaticMode PROGMEM =
       "{\"name\": \"Automatic Mode\",\"unique_id\": "
       "\"322707E4_edilkamin_automatic_mode\",\"icon\": "
-      "\"mdi:refresh-auto\",\"optimistic\": \"true\", \"device\": {   "
+      "\"mdi:refresh-auto\",\"optimistic\": true, \"device\": {   "
       "\"identifiers\": [  \"322707E4\"   ]},\"availability\": {   \"topic\": "
-      "\"edilkamin/322707E4/availability/state\",   \"payload_available\": "
+      "\"edilkamin/322707E4/bridge/availability\",   \"payload_available\": "
       "\"ONLINE\",   \"payload_not_available\": "
       "\"OFFLINE\"},\"command_topic\": "
       "\"edilkamin/322707E4/automatic_mode/set\",\"state_topic\": "
-      "\"edilkamin/322707E4/automatic_mode/state\",\"retain\": true }";
+      "\"edilkamin/322707E4/automatic_mode/state\",\"retain\": false }";
 
-  void aesEncrypt(char *plainText, byte *output);
+  bool aesEncrypt(const byte *plainText, byte *output);
   bool aesDecrypt(const byte *cryptedText, byte *output, size_t length = 32);
   void getNtpTime(const char *ntpServer, long gmtOffset_sec);
   void getTimestamp(byte *ts);
-  // void hexDebug(byte *data, size_t length, char *returnStr);
-  void crc16modbus(byte *msg, size_t len, byte *crcOut);
   bool createBtPacket(byte *cmd, size_t len, byte *btPacket);
-  void getBtContent(byte *rcvd, size_t len, structDatagram *d);
 };
 
 #endif

@@ -27,9 +27,17 @@ struct String : std::string {
 struct WiFiClient {};
 struct PubSubClient {
   std::map<std::string, std::string> states;
+  std::map<std::string, bool> retained;
+  bool isConnected = true;
+  int failAtCall = -1;
+  int publishCalls = 0;
   explicit PubSubClient(WiFiClient &) {}
-  bool publish(const char *topic, const char *value, bool = false) {
+  bool connected() const { return isConnected; }
+  bool publish(const char *topic, const char *value, bool retain = false) {
+    const int call = publishCalls++;
+    if (failAtCall == call) return false;
     states[topic] = value;
+    retained[topic] = retain;
     return true;
   }
 };
@@ -66,14 +74,20 @@ bool Helper::aesDecrypt(const byte *input, byte *output, size_t length) {
 
 static void reset() {
   for (auto &entry : btWriteQueue) entry.name = Helper::NO_CMD;
+  btManualOff = false;
+  doBtConnect = true;
+  bleConnected = true;
   controlTransaction.cancel();
   alarmReset = AlarmReset::Transaction();
   diagnosticNext = Diagnostics::Count;
+  diagnosticFullRefresh = true;
+  diagnosticBootPassDone = false;
   currentDiagnostic = -1;
   bleMtu = 300;
   operatingStateKnown = false;
   memset(diagnosticSeen, 0, sizeof(diagnosticSeen));
   memset(diagnosticValid, 0, sizeof(diagnosticValid));
+  memset(diagnosticDirty, 0, sizeof(diagnosticDirty));
   fanRefreshStep = fanRefreshComplete;
   fans = FanControl();
   fans.setEquipment(3);
@@ -84,6 +98,10 @@ static void reset() {
   currentPowerLevel = 2;
   automatic = false;
   mqttClient.states.clear();
+  mqttClient.retained.clear();
+  mqttClient.isConnected = true;
+  mqttClient.failAtCall = -1;
+  mqttClient.publishCalls = 0;
   transport.writes.clear();
   transport.working = true;
   transport.disconnected = false;
@@ -308,6 +326,7 @@ int main() {
   assert(writeBtData()); sent({1,3,2,0xe6,0,1});
   assert(reply({1,3,2,0,0}));
   assert(state("alarm_reset_result/state") == "Alarm cleared");
+  assert(state("alarm_code/state") == "0");
   assert(!writeBtData());
   assert(mqttClient.states.count("edilkamin/322707E4/hvac_mode/state") == 0);
   unsigned resetWrites = 0;
@@ -334,5 +353,171 @@ int main() {
   handleBtFailure();
   assert(state("alarm_reset_result/state") == "Request failed");
   assert(!writeBtData());
+
+  // Regression: publishSensorDiscovery must not mark later valid sensors OFFLINE on one failure.
+  reset();
+  publishSensor(SensorDiscovery::Alarm, "0");
+  publishSensor(SensorDiscovery::StatusCode, "2/2");
+  mqttClient.publishCalls = 0;
+  mqttClient.failAtCall = 0; // Fail config publish of Alarm (index 0)
+  publishSensorDiscovery();
+  assert(sensorDiscoveryDirty);
+  assert(state("status_code/availability") == "ONLINE");
+
+  // Regression: preset_mode=Auto works before first READ_FAN; Man. Px and fan_mode trigger refresh.
+  reset();
+  fan1PowerValid = fan1PowerFresh = false;
+  mqtt("preset_mode/set", "Auto");
+  assert(writeBtData()); sent({1, 6, 5, 35, 1, 1});
+  assert(reply({1, 6, 5, 35, 1, 1}));
+
+  reset();
+  fan1PowerValid = true;
+  fan1PowerFresh = false;
+  mqtt("preset_mode/set", "Man. P3");
+  assert(fanRefreshStep == 0); // Refresh triggered instead of silently dropping command.
+  assert(writeBtData()); sent({1, 3, 5, 72, 0, 1}); assert(reply({1, 3, 2, 0, 1}));
+  assert(writeBtData()); sent({1, 3, 5, 43, 0, 1}); assert(reply({1, 3, 2, 0, 0}));
+  assert(writeBtData()); sent({1, 3, 5, 41, 0, 1}); assert(reply({1, 3, 2, 4, 2}));
+  assert(writeBtData()); sent({1, 6, 5, 35, 0, 1}); assert(reply({1, 6, 5, 35, 0, 1}));
+  assert(writeBtData()); sent({1, 6, 5, 41, 4, 3}); assert(reply({1, 6, 5, 41, 4, 3}));
+  assert(state("preset_mode/state") == "Man. P3");
+
+  reset();
+  fans.requireRefresh(); // Simulates READ_RELAX failure while fan1PowerFresh is still true.
+  mqtt("fan_mode/set", "60%");
+  assert(fanRefreshStep == 0);
+  assert(writeBtData()); sent({1, 3, 5, 72, 0, 1}); assert(reply({1, 3, 2, 0, 1}));
+  assert(writeBtData()); sent({1, 3, 5, 43, 0, 1}); assert(reply({1, 3, 2, 0, 0}));
+  assert(writeBtData()); sent({1, 3, 5, 41, 0, 1}); assert(reply({1, 3, 2, 2, 4}));
+  assert(writeBtData()); sent({1, 6, 5, 41, 3, 4}); assert(reply({1, 6, 5, 41, 3, 4}));
+  assert(state("fan_mode/state") == "60%");
+
+  // Regression: READ_FAN updates preset_mode too, and READ_AUTOMATIC=0 restores preset_mode.
+  reset();
+  for (size_t i = 0; i < queryQueueElements; ++i)
+    assert(queryQueue[i].name != Helper::READ_POWER);
+  automatic = false;
+  queueBtCommand(Helper::READ_FAN, h.readFan);
+  assert(writeBtData()); assert(reply({1, 3, 2, 5, 4}));
+  assert(state("fan_mode/state") == "100%");
+  assert(state("preset_mode/state") == "Man. P4");
+  assert(mqttClient.retained["edilkamin/322707E4/preset_mode/state"]);
+  queueBtCommand(Helper::READ_AUTOMATIC, h.readAutomatic);
+  assert(writeBtData()); assert(reply({1, 3, 2, 1, 0}));
+  assert(state("preset_mode/state") == "Auto");
+  queueBtCommand(Helper::READ_AUTOMATIC, h.readAutomatic);
+  assert(writeBtData()); assert(reply({1, 3, 2, 0, 0}));
+  assert(state("preset_mode/state") == "Man. P4");
+
+  // Regression: rapid target temperature updates coalesce in-place.
+  reset();
+  mqtt("target_temperature/set", "20.0");
+  mqtt("target_temperature/set", "21.5");
+  mqtt("target_temperature/set", "22.5");
+  assert(writeBtData()); sent({1, 6, 5, 37, 0, 225});
+  assert(reply({1, 6, 5, 37, 0, 225}));
+  assert(!writeBtData());
+
+  // Regression: manual bluetooth=OFF prevents automatic reconnect requests until ON.
+  reset();
+  mqtt("bluetooth/set", "OFF");
+  assert(btManualOff && !doBtConnect);
+  assert(state("bluetooth/state") == "OFF");
+  mqtt("diagnostics/refresh", "PRESS");
+  assert(!doBtConnect);
+  mqtt("bluetooth/set", "ON");
+  assert(!btManualOff && doBtConnect);
+
+  // Regression: diagnostics pass deduplicates shared registers and derives P1..P5 from block read.
+  reset();
+  mqtt("diagnostics/refresh", "PRESS");
+  unsigned fullReads = 0;
+  while (writeBtData()) {
+    ++fullReads;
+    const byte count = transport.writes.back()[5];
+    if (count == 8) {
+      assert(reply({1,3,16,'A','B',0,0,0,0,0,0,0,0,0,0,0,0,0,0}));
+    } else if (count == 5) {
+      assert(reply({1,3,10, 0,10, 0,20, 0,30, 0,40, 0,50}));
+    } else {
+      assert(reply({1,3,2, 0,1}));
+    }
+  }
+  assert(fullReads == 22); // Down from 30: no duplicate 02E4/E5/E6, P1..P5 from 0335x5.
+  assert(state("working_hours_p1/state") == "10");
+  assert(state("working_hours_p5/state") == "50");
+  assert(state("working_hours_total/state") == "150");
+
+  // Periodic diagnostics pass skips static Text fields and fresh polled status registers.
+  transport.writes.clear();
+  refreshDiagnostics(false);
+  unsigned periodicReads = 0;
+  while (writeBtData()) {
+    ++periodicReads;
+    const byte count = transport.writes.back()[5];
+    assert(count != 8); // No static 8-register identity reads in periodic pass.
+    if (count == 5) {
+      assert(reply({1,3,10, 0,10, 0,20, 0,30, 0,40, 0,50}));
+    } else {
+      assert(reply({1,3,2, 0,1}));
+    }
+  }
+  assert(periodicReads == 5);
+
+  // Small MTU (< 51) falls back to individual P1..P5 reads instead of block read.
+  reset();
+  bleMtu = 36; // Fits 32-byte replies (32 + 3 = 35 <= 36), rejects 48-byte replies.
+  refreshDiagnostics(false);
+  unsigned smallMtuReads = 0;
+  while (writeBtData()) {
+    ++smallMtuReads;
+    assert(transport.writes.back()[5] == 1);
+    assert(reply({1,3,2, 0,7}));
+  }
+  assert(smallMtuReads == 12); // HW rev, DB code, 02E4/E5/E6 (once each), alarms, ignitions, P1..P5
+  assert(state("working_hours_p1/state") == "7");
+  assert(!diagnosticValid[Diagnostics::WorkingHoursTotal]);
+
+  // Regression: clearRetainedCommandTopics clears stale retained commands with empty retained payload.
+  reset();
+  clearRetainedCommandTopics();
+  assert(state("hvac_mode/set") == "" && mqttClient.retained["edilkamin/322707E4/hvac_mode/set"]);
+  assert(state("relax/set") == "" && mqttClient.retained["edilkamin/322707E4/relax/set"]);
+  assert(state("alarm_reset/set") == "" && mqttClient.retained["edilkamin/322707E4/alarm_reset/set"]);
+  staticDiscoveryDirty = false;
+  mqttCallback("homeassistant/status", reinterpret_cast<byte *>(const_cast<char *>("online")), 6);
+  assert(staticDiscoveryDirty);
+  publishStaticDiscovery();
+  assert(!staticDiscoveryDirty);
+
+  // Regression: fan-independent user writes run immediately ahead of fan bootstrap,
+  // while fan-dependent writes still wait for bootstrap and preserve FIFO order.
+  reset();
+  fanRefreshStep = 0; // Fresh BLE wake-up from sleep.
+  mqtt("relax/set", "ON");
+  mqtt("target_temperature/set", "22.5");
+  assert(writeBtData()); sent({1, 6, 5, 43, 1, 1});
+  assert(reply({1, 6, 5, 43, 1, 1}));
+  assert(state("relax/state") == "ON");
+  assert(writeBtData()); sent({1, 6, 5, 37, 0, 225});
+  assert(reply({1, 6, 5, 37, 0, 225}));
+  assert(state("target_temperature/state") == "22.5");
+  assert(writeBtData()); sent({1, 3, 5, 72, 0, 1}); // Bootstrap runs afterwards.
+  assert(reply({1, 3, 2, 0, 1}));
+
+  reset();
+  fanRefreshStep = 0;
+  fan1PowerFresh = false;
+  mqtt("preset_mode/set", "Man. P2");
+  mqtt("relax/set", "OFF"); // Must stay behind Man. P2 (strict FIFO).
+  assert(writeBtData()); sent({1, 3, 5, 72, 0, 1}); assert(reply({1, 3, 2, 0, 1}));
+  assert(writeBtData()); sent({1, 3, 5, 43, 0, 1}); assert(reply({1, 3, 2, 0, 0}));
+  assert(writeBtData()); sent({1, 3, 5, 41, 0, 1}); assert(reply({1, 3, 2, 4, 1}));
+  assert(writeBtData()); sent({1, 6, 5, 35, 0, 1}); assert(reply({1, 6, 5, 35, 0, 1}));
+  assert(writeBtData()); sent({1, 6, 5, 41, 4, 2}); assert(reply({1, 6, 5, 41, 4, 2}));
+  assert(writeBtData()); sent({1, 6, 5, 43, 0, 0}); assert(reply({1, 6, 5, 43, 0, 0}));
+  assert(state("preset_mode/state") == "Man. P2" && state("relax/state") == "OFF");
+
   puts("Firmware MQTT / BLE flow tests passed (transport and AES mocked)");
 }
